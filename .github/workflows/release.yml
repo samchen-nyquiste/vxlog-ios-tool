@@ -1,0 +1,56 @@
+name: Release
+
+# 打一个以 v 开头的 tag（如 v0.1.0）并 push，即在 macOS runner 上构建 arm64 +
+# x86_64 的 universal 二进制、打成 zip 并发布到 Releases。资产名固定不含版本号，
+# 便于网站用 https://github.com/samchen-nyquiste/vxlog-ios-tool/releases/latest/download/keytool-ios-macos-universal.zip
+# 这个永久直链。也可在 Actions 页手动 Run workflow。
+#
+# 不做付费签名/公证：只给 universal 二进制打一个免费的 ad-hoc 标记（Apple Silicon
+# 上 arm64 可执行文件的最低要求，不涉及 Developer ID、不花钱）。用户首次打开仍会被
+# Gatekeeper 拦，按 README 里的一条 xattr 命令解除即可。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build universal binary and zip
+        run: |
+          set -euo pipefail
+          mkdir -p build "keytool-ios-macos"
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o build/keytool-ios-arm64 .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o build/keytool-ios-amd64 .
+          lipo -create build/keytool-ios-arm64 build/keytool-ios-amd64 -output "keytool-ios-macos/keytool-ios"
+          # 免费 ad-hoc 标记（非付费签名），保证 arm64 能在 Apple Silicon 启动
+          codesign --force --sign - "keytool-ios-macos/keytool-ios"
+          codesign --verify --strict "keytool-ios-macos/keytool-ios"
+          lipo -info "keytool-ios-macos/keytool-ios"
+          cp README.md LICENSE "keytool-ios-macos/" 2>/dev/null || cp README.md "keytool-ios-macos/"
+          mkdir -p dist
+          ditto -c -k --keepParent "keytool-ios-macos" dist/keytool-ios-macos-universal.zip
+          ls -la dist
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/keytool-ios-macos-universal.zip
+          fail_on_unmatched_files: true

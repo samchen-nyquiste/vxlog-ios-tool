@@ -1,0 +1,8 @@
+bin/
+*.exe
+keys.json
+keys.txt
+image-keys.json
+.keytool-*
+__pycache__/
+private-output/
