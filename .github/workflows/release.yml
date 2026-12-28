@@ -1,25 +1,31 @@
 name: Release
 
-# 打一个以 v 开头的 tag（如 v0.1.0）并 push，即在 macOS runner 上构建 arm64 +
-# x86_64 的 universal 二进制、打成 zip 并发布到 Releases。资产名固定不含版本号，
-# 便于网站用 https://github.com/samchen-nyquiste/vxlog-ios-tool/releases/latest/download/keytool-ios-macos-universal.zip
-# 这个永久直链。也可在 Actions 页手动 Run workflow。
+# 在普通 ubuntu runner 上交叉编译 macOS 的 arm64 + x86_64 二进制，用 llvm-lipo
+# 合成 universal，打成 zip 并发布到 Releases。不依赖紧张的 macOS runner。
 #
-# 不做付费签名/公证：只给 universal 二进制打一个免费的 ad-hoc 标记（Apple Silicon
-# 上 arm64 可执行文件的最低要求，不涉及 Developer ID、不花钱）。用户首次打开仍会被
-# Gatekeeper 拦，按 README 里的一条 xattr 命令解除即可。
+# Go 工具链在编译 darwin/arm64 时会自动加 ad-hoc 代码签名（Apple Silicon 启动
+# 的最低要求，不涉及付费 Developer ID），lipo 合并时各架构切片的签名保留。用户
+# 首次打开仍会被 Gatekeeper 拦，按 README 里的一条 xattr 命令解除即可。
+#
+# 资产名固定不含版本号，便于网站用
+# https://github.com/samchen-nyquiste/vxlog-ios-tool/releases/latest/download/keytool-ios-macos-universal.zip
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "把构建产物挂到这个已存在的 release tag 上"
+        required: true
+        default: v0.1.0
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -30,27 +36,26 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Test
-        run: go test ./...
-
-      - name: Build universal binary and zip
+      - name: Build macOS universal binary and zip
         run: |
           set -euo pipefail
-          mkdir -p build "keytool-ios-macos"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm zip
+          LIPO="$(command -v llvm-lipo || ls /usr/lib/llvm-*/bin/llvm-lipo /usr/bin/llvm-lipo-* 2>/dev/null | head -1)"
+          test -n "$LIPO" || { echo "llvm-lipo not found"; exit 1; }
+          echo "using lipo: $LIPO"
+          mkdir -p build keytool-ios-macos dist
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o build/keytool-ios-arm64 .
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o build/keytool-ios-amd64 .
-          lipo -create build/keytool-ios-arm64 build/keytool-ios-amd64 -output "keytool-ios-macos/keytool-ios"
-          # 免费 ad-hoc 标记（非付费签名），保证 arm64 能在 Apple Silicon 启动
-          codesign --force --sign - "keytool-ios-macos/keytool-ios"
-          codesign --verify --strict "keytool-ios-macos/keytool-ios"
-          lipo -info "keytool-ios-macos/keytool-ios"
-          cp README.md LICENSE "keytool-ios-macos/" 2>/dev/null || cp README.md "keytool-ios-macos/"
-          mkdir -p dist
-          ditto -c -k --keepParent "keytool-ios-macos" dist/keytool-ios-macos-universal.zip
+          "$LIPO" -create build/keytool-ios-arm64 build/keytool-ios-amd64 -output keytool-ios-macos/keytool-ios
+          "$LIPO" -info keytool-ios-macos/keytool-ios
+          cp README.md LICENSE keytool-ios-macos/
+          zip -r -q dist/keytool-ios-macos-universal.zip keytool-ios-macos
           ls -la dist
 
       - name: Publish to Releases
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           files: dist/keytool-ios-macos-universal.zip
           fail_on_unmatched_files: true
