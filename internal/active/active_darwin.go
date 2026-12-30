@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"github.com/samchen-nyquiste/keytool-ios/internal/uistream"
 )
 
 //go:embed capture_lldb.py
@@ -62,17 +64,23 @@ func collectDarwinSymbol(ctx context.Context, p Params, symbol string) (*capture
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start LLDB: %w", err)
 	}
+	captured := 0
 	out, parseErr := parseCapture(stdout, func(e captureEvent) {
-		if e.Type == "waiting" {
+		switch e.Type {
+		case "waiting":
 			fmt.Fprintln(os.Stderr, "LLDB 正在等待新进程：请完全退出微信（⌘Q），重新打开并登录。")
-		}
-		if e.Type == "ready" {
+			p.OnEvent.Call(uistream.Event{Phase: uistream.PhaseWaitingLogin})
+		case "ready":
 			fmt.Fprintf(os.Stderr, "LLDB 已附加 pid=%d，架构=%s。\n", e.PID, e.Arch)
 			if e.Pending {
 				fmt.Fprintln(os.Stderr, "断点尚未解析，等待加密库加载后自动捕获候选。")
 			} else {
 				fmt.Fprintln(os.Stderr, "断点已解析，正在捕获候选。")
 			}
+			p.OnEvent.Call(uistream.Event{Phase: uistream.PhaseAttached, PID: e.PID, Arch: e.Arch, Pending: e.Pending})
+		case "candidate":
+			captured++
+			p.OnEvent.Call(uistream.Event{Phase: uistream.PhaseCapturing, Count: captured, PID: e.PID})
 		}
 	})
 	waitErr := cmd.Wait()

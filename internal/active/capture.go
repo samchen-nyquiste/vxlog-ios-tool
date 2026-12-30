@@ -79,6 +79,11 @@ func parseCapture(r io.Reader, progress func(captureEvent)) (*captureSession, er
 			if !seen[h] {
 				out.Candidates = append(out.Candidates, key)
 				seen[h] = true
+				// Drive a live "captured N" counter. Only newly-seen candidates
+				// fire, and the callback is told the count, never the key hex.
+				if progress != nil {
+					progress(captureEvent{Type: "candidate", PID: out.PID})
+				}
 			}
 		case "error":
 			captureErr = fmt.Errorf("LLDB %s: %s", e.Stage, e.Message)
@@ -90,7 +95,7 @@ func parseCapture(r io.Reader, progress func(captureEvent)) (*captureSession, er
 			done = true
 		}
 		if progress != nil && (e.Type == "ready" || e.Type == "waiting") {
-			progress(e)
+			progress(captureEvent{Type: e.Type, PID: e.PID, Arch: e.Arch, Pending: e.Pending})
 		}
 	}
 	if err := scanner.Err(); err != nil {

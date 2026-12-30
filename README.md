@@ -30,6 +30,14 @@ sudo ./keytool-ios-macos/keytool-ios -relogin -format wxkeydump -o keys.json
 
 产出的 `keys.json` 按 wxkeydump v1 契约，可直接导入 WXLog。完整参数、支持范围与验证说明见下方原始文档。
 
+**推荐：带引导的浏览器界面。** 加 `-ui` 会在本机打开一个网页，一步步提示你退出微信、重新登录，实时显示抓取进度，完成后用一个按钮把 `keys.json` 下载成你自己的文件（无需 `sudo chown`），再上传回 WXLog：
+
+```bash
+sudo ./keytool-ios-macos/keytool-ios -relogin -ui
+```
+
+界面只监听 `127.0.0.1`，带一次性校验串，用完即关。想先看界面长什么样（无需微信）可用 `-ui-demo`。
+
 > 为什么不做正式签名：正式签名需要付费的 Apple Developer ID 并做公证。这里只用免费的 ad-hoc 标记满足 Apple Silicon 对 arm64 可执行文件的最低要求，因此会有上面的一次性 Gatekeeper 提示。
 
 ---
@@ -54,9 +62,14 @@ make build
 ## 使用
 
 ```bash
+# 带引导界面：浏览器里一步步完成，结束后下载 keys.json（推荐）
+sudo ./bin/keytool-ios -relogin -ui
+
 # 等待重新登录，获取数据库和图片密钥，原子写入 0600 文件
 sudo ./bin/keytool-ios -relogin -o keys.json
 ```
+
+`-ui` 启动一个本地网页（仅 `127.0.0.1` + 一次性校验串），把下面的“退出微信并重新登录”提示做成醒目的分步界面，实时显示抓取进度，完成后提供“下载 keys.json / 复制”按钮；下载的文件归当前用户所有。仍可同时用 `-o` 落盘，`sudo` 下落盘文件会自动归还给当前用户。`-ui` 也可与 `-active`、`-no-brute-uin` 等组合，`-ui-demo` 用样例数据预览界面（无需微信）。
 
 看到“LLDB 正在等待新进程”后，完全退出微信（⌘Q），重新打开并登录。`-wait` 是包括等待启动在内的数据库捕获总窗口，默认 180 秒。启动阶段加密库可能尚未加载，此时会显示“断点尚未解析”，工具继续等待并在库加载后自动解析；只有整个窗口结束仍未解析时才报告断点错误。捕获期间调试断点会频繁暂停进程，实测可能造成明显卡顿；窗口结束或取消时移除断点并分离。随后可能进行图片 UIN 内存扫描，最长 10 分钟。
 

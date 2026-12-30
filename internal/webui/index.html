@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>keytool-ios · 取密钥</title>
+<style>
+  :root { color-scheme: light dark; --bg:#0f1115; --card:#171a21; --mut:#8a93a6; --fg:#e8ecf3;
+    --line:#242938; --accent:#2f81f7; --ok:#2ea043; --warn:#d29922; --err:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+    font:15px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro","PingFang SC",system-ui,sans-serif; }
+  .wrap { max-width:640px; margin:0 auto; padding:32px 20px 64px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--mut); margin:0 0 24px; font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+  .steps { list-style:none; margin:0; padding:0; }
+  .steps li { display:flex; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
+  .steps li:last-child { border-bottom:0; }
+  .dot { flex:0 0 22px; height:22px; margin-top:1px; border-radius:50%; border:2px solid var(--line);
+    display:grid; place-items:center; font-size:12px; color:var(--mut); }
+  .step.active .dot { border-color:var(--accent); color:var(--accent); }
+  .step.done .dot { border-color:var(--ok); background:var(--ok); color:#fff; }
+  .step .t { font-weight:600; }
+  .step.pending .t, .step.pending .d { color:var(--mut); }
+  .step .d { color:var(--mut); font-size:13px; }
+  .big { font-size:17px; font-weight:700; }
+  .live { color:var(--accent); font-size:13px; min-height:18px; }
+  .relogin { background:rgba(47,129,247,.09); border:1px solid rgba(47,129,247,.35);
+    border-radius:10px; padding:14px 16px; margin-top:10px; display:none; }
+  .relogin.show { display:block; }
+  .relogin b { font-size:16px; }
+  .result { display:none; }
+  .result.show { display:block; }
+  .summary { font-size:14px; margin:0 0 14px; }
+  .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; margin-right:6px; }
+  .pill.ok { background:rgba(46,160,67,.16); color:#56d364; }
+  .pill.warn { background:rgba(210,153,34,.16); color:#e3b341; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; margin-top:8px; }
+  button, a.btn { font:inherit; cursor:pointer; border-radius:8px; padding:9px 16px; border:1px solid var(--line);
+    background:#20242e; color:var(--fg); text-decoration:none; display:inline-block; }
+  button.primary, a.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  .warnbox { background:rgba(210,153,34,.1); border:1px solid rgba(210,153,34,.35); border-radius:10px;
+    padding:12px 14px; margin-top:14px; font-size:13px; color:#e3b341; display:none; }
+  .warnbox.show { display:block; }
+  .errbox { color:var(--err); font-size:14px; display:none; }
+  .errbox.show { display:block; }
+  .foot { color:var(--mut); font-size:12px; margin-top:8px; }
+  code { background:#0b0d12; padding:1px 6px; border-radius:5px; font-size:13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>取密钥 · keytool-ios</h1>
+  <p class="sub">取好后，把 keys.json 上传回 WXLog 的「已有 keys.json？上传」即可。</p>
+
+  <div class="card">
+    <ul class="steps">
+      <li class="step done" id="s-prepare"><span class="dot">1</span><div>
+        <div class="t">准备</div><div class="d" id="d-prepare">确认微信已登录</div></div></li>
+      <li class="step pending" id="s-capture"><span class="dot">2</span><div style="flex:1">
+        <div class="t">退出微信、重新登录</div>
+        <div class="relogin" id="relogin"><b>👉 现在请完全退出微信（⌘Q），再重新打开并登录。</b>
+          <div class="d" style="margin-top:4px">登录过程中工具会抓取各数据库的密钥，这一步必须做，否则抓不全。</div></div>
+        <div class="live" id="live"></div></div></li>
+      <li class="step pending" id="s-done"><span class="dot">3</span><div>
+        <div class="t">完成</div><div class="d" id="d-done">等待密钥就绪</div></div></li>
+    </ul>
+  </div>
+
+  <div class="card result" id="result">
+    <p class="summary" id="summary"></p>
+    <div class="row">
+      <a class="btn primary" id="dl" download="keys.json">下载 keys.json</a>
+      <button id="copy">复制内容</button>
+    </div>
+    <div class="warnbox" id="partial">
+      有数据库没抓到密钥。请在微信里多打开几个会话、联系人，或再退出重登一次，然后重试。
+      <div class="row"><button id="retry">重新抓取</button></div>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button id="done">完成并退出</button>
+    </div>
+    <p class="foot">下载的文件归你所有（不是 root）。本页用完即关，工具会停止本地服务。</p>
+  </div>
+
+  <div class="card errbox" id="err"></div>
+</div>
+
+<script>
+(function () {
+  var t = new URLSearchParams(location.search).get("t") || "";
+  var q = "?t=" + encodeURIComponent(t);
+  var el = function (id) { return document.getElementById(id); };
+  var live = el("live"), relogin = el("relogin");
+
+  function setStep(id, state) {
+    var li = el(id); if (!li) return;
+    li.className = "step " + state; // pending | active | done
+  }
+
+  function showResult() {
+    fetch("/result" + q).then(function (r) { return r.json(); }).then(function (res) {
+      if (res.error) {
+        el("err").textContent = "抓取失败：" + res.error + "（请重新退出微信并重登，再重试）";
+        el("err").classList.add("show");
+        el("result").classList.remove("show");
+        return;
+      }
+      if (!res.ready) return;
+      el("summary").innerHTML = res.summary || "密钥已就绪。";
+      el("dl").href = "/keys.json" + q;
+      el("dl").setAttribute("download", res.filename || "keys.json");
+      el("result").classList.add("show");
+      setStep("s-done", "done");
+      el("d-done").textContent = "密钥已就绪";
+    });
+  }
+
+  var phases = {
+    preparing: function () { el("d-prepare").textContent = "正在查找运行中的微信…"; },
+    waiting_login: function () {
+      setStep("s-capture", "active"); relogin.classList.add("show");
+      live.textContent = "正在等待微信重新启动…";
+    },
+    attached: function (e) {
+      relogin.classList.remove("show"); setStep("s-capture", "active");
+      live.textContent = e.pending ? "已附加进程，等待加密库加载…" : "已附加进程，正在捕获密钥…";
+    },
+    capturing: function (e) { live.textContent = "正在捕获密钥，已捕获 " + (e.count || 0) + " 个候选…"; },
+    verifying: function () { live.textContent = "正在校验密钥能否解开数据库…"; },
+    scanning_image: function () { live.textContent = "正在扫描图片密钥（可能要几分钟）…"; },
+    done: function (e) {
+      setStep("s-capture", "done"); relogin.classList.remove("show");
+      live.textContent = "抓取完成：" + (e.db_keys || 0) + " 个数据库密钥"
+        + (e.unmatched ? "，" + e.unmatched + " 个未覆盖" : "");
+      el("partial").classList.toggle("show", !!e.unmatched);
+      showResult();
+    },
+    error: function (e) {
+      live.textContent = "";
+      el("err").textContent = "抓取失败：" + (e.message || "未知错误") + "（请重新退出微信并重登，再重试）";
+      el("err").classList.add("show");
+    }
+  };
+
+  var es = new EventSource("/events" + q);
+  es.onmessage = function (m) {
+    var e; try { e = JSON.parse(m.data); } catch (_) { return; }
+    var fn = phases[e.phase]; if (fn) fn(e);
+  };
+
+  el("copy").onclick = function () {
+    var b = el("copy");
+    fetch("/keys.json" + q).then(function (r) { return r.text(); }).then(function (txt) {
+      return navigator.clipboard.writeText(txt);
+    }).then(function () {
+      b.textContent = "已复制 ✓"; setTimeout(function () { b.textContent = "复制内容"; }, 1800);
+    }).catch(function () { b.textContent = "复制失败"; });
+  };
+  el("retry").onclick = function () {
+    fetch("/retry" + q, { method: "POST" });
+    el("result").classList.remove("show"); el("err").classList.remove("show");
+    el("partial").classList.remove("show");
+    setStep("s-capture", "pending"); setStep("s-done", "pending");
+    el("d-done").textContent = "等待密钥就绪"; live.textContent = "";
+  };
+  el("done").onclick = function () {
+    fetch("/close" + q, { method: "POST" });
+    document.body.innerHTML =
+      '<div class="wrap"><div class="card"><p class="big">已完成，可以关掉本页了。</p>'
+      + '<p class="sub">keys.json 已经下载好；回到 WXLog 点「已有 keys.json？上传」选它即可。</p></div></div>';
+  };
+
+  showResult(); // in case the result was ready before this page connected
+})();
+</script>
+</body>
+</html>

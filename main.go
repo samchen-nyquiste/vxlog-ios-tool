@@ -7,16 +7,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/samchen-nyquiste/keytool-ios/internal/active"
+	"github.com/samchen-nyquiste/keytool-ios/internal/uistream"
+	"github.com/samchen-nyquiste/keytool-ios/internal/webui"
 	"github.com/samchen-nyquiste/keytool-ios/internal/wechat"
 	"github.com/samchen-nyquiste/keytool-ios/pkg/util/dat2img"
 )
@@ -44,41 +52,69 @@ type result struct {
 	Notes         string            `json:"notes,omitempty"`
 }
 
+// options are the parsed command-line flags, shared by the CLI and web-UI paths.
+type options struct {
+	pid                                                  int
+	uin, wxid, dataDir, scanDir                          string
+	imgOnly, wide, noBruteUin, forceActive, forcePassive bool
+	waitSec                                              int
+	relogin, asJSON                                      bool
+	outputFormat, outputPath                             string
+	ui, uiDemo                                           bool
+}
+
 func main() {
-	var (
-		pid          = flag.Int("p", 0, "target WeChat process PID")
-		uinFlag      = flag.String("uin", "", "WeChat uin (decimal); if empty, auto-discover")
-		wxidFlag     = flag.String("wxid", "", "override wxid (default: from data dir)")
-		dataDir      = flag.String("datadir", "", "override account data dir")
-		scanDir      = flag.String("scan", "", "extra dir to search for the uin")
-		imgOnly      = flag.Bool("img-only", false, "only compute the image key; skip data-key memory scan")
-		wide         = flag.Bool("wide", false, "scan all MALLOC_* memory zones for the data key (slower)")
-		noBruteUin   = flag.Bool("no-brute-uin", false, "skip scanning process memory for the uin (image key may be unavailable)")
-		forceActive  = flag.Bool("active", false, "force active data-key capture (crypto-hook) regardless of version")
-		forcePassive = flag.Bool("passive", false, "force passive memory scan for the data key")
-		waitSec      = flag.Int("wait", 180, "active capture window in seconds")
-		relogin      = flag.Bool("relogin", false, "attach at next WeChat launch; capture keys used during login")
-		asJSON       = flag.Bool("json", false, "output JSON")
-		outputFormat = flag.String("format", "native", "JSON format: native or wxkeydump")
-		outputPath   = flag.String("o", "", "write JSON atomically to a file with mode 0600")
-	)
+	var o options
+	flag.IntVar(&o.pid, "p", 0, "target WeChat process PID")
+	flag.StringVar(&o.uin, "uin", "", "WeChat uin (decimal); if empty, auto-discover")
+	flag.StringVar(&o.wxid, "wxid", "", "override wxid (default: from data dir)")
+	flag.StringVar(&o.dataDir, "datadir", "", "override account data dir")
+	flag.StringVar(&o.scanDir, "scan", "", "extra dir to search for the uin")
+	flag.BoolVar(&o.imgOnly, "img-only", false, "only compute the image key; skip data-key memory scan")
+	flag.BoolVar(&o.wide, "wide", false, "scan all MALLOC_* memory zones for the data key (slower)")
+	flag.BoolVar(&o.noBruteUin, "no-brute-uin", false, "skip scanning process memory for the uin (image key may be unavailable)")
+	flag.BoolVar(&o.forceActive, "active", false, "force active data-key capture (crypto-hook) regardless of version")
+	flag.BoolVar(&o.forcePassive, "passive", false, "force passive memory scan for the data key")
+	flag.IntVar(&o.waitSec, "wait", 180, "active capture window in seconds")
+	flag.BoolVar(&o.relogin, "relogin", false, "attach at next WeChat launch; capture keys used during login")
+	flag.BoolVar(&o.asJSON, "json", false, "output JSON")
+	flag.StringVar(&o.outputFormat, "format", "native", "JSON format: native or wxkeydump")
+	flag.StringVar(&o.outputPath, "o", "", "write JSON atomically to a file with mode 0600")
+	flag.BoolVar(&o.ui, "ui", false, "open a local web page that walks through capture and offers keys.json to download")
+	flag.BoolVar(&o.uiDemo, "ui-demo", false, "run the web UI against scripted sample data (no WeChat needed), for previewing the interface")
 	flag.Parse()
-	if *forcePassive && (*forceActive || *relogin) {
+
+	if o.forcePassive && (o.forceActive || o.relogin) {
 		fail("-passive conflicts with -active/-relogin")
 	}
-	if *relogin && *imgOnly {
+	if o.relogin && o.imgOnly {
 		fail("-relogin requires database capture")
 	}
-	if *waitSec <= 0 {
+	if o.waitSec <= 0 {
 		fail("-wait must be positive")
 	}
-	if *outputFormat != "native" && *outputFormat != "wxkeydump" {
+	if o.outputFormat != "native" && o.outputFormat != "wxkeydump" {
 		fail("-format must be native or wxkeydump")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	acc := pickAccount(*pid)
+	if o.ui || o.uiDemo {
+		runUI(ctx, o)
+		return
+	}
+	runCLI(ctx, o)
+}
+
+// extract performs the full key extraction, emitting progress through emit (a
+// nil emit is a no-op). It returns an error only when no target account can be
+// selected; per-key failures are recorded in result.Notes, as before.
+func extract(ctx context.Context, o options, emit uistream.Emit) (result, error) {
+	emit.Call(uistream.Event{Phase: uistream.PhasePreparing})
+	acc, err := pickAccount(o.pid)
+	if err != nil {
+		return result{}, err
+	}
 	res := result{
 		Account:     acc.Name,
 		PID:         acc.PID,
@@ -89,12 +125,12 @@ func main() {
 	}
 
 	base := acc.DataDir
-	if *dataDir != "" {
-		base = *dataDir
+	if o.dataDir != "" {
+		base = o.dataDir
 		res.DataDir = base
 	}
 
-	res.Wxid = *wxidFlag
+	res.Wxid = o.wxid
 	if res.Wxid == "" {
 		res.Wxid = cleanWxidFromPath(base, acc.Name)
 	}
@@ -104,11 +140,11 @@ func main() {
 		thumbDir := base
 		loginDir, docRoot := locateLoginDir(base, res.Wxid)
 
-		if *uinFlag != "" {
-			ks, _ := dat2img.DeriveV4ImageKey(*uinFlag, res.Wxid)
+		if o.uin != "" {
+			ks, _ := dat2img.DeriveV4ImageKey(o.uin, res.Wxid)
 			ok, sample, err := dat2img.VerifyV4ImageKey(thumbDir, []byte(ks))
 			if ok {
-				setImageKey(&res, *uinFlag, ks, true, sample)
+				setImageKey(&res, o.uin, ks, true, sample)
 			} else {
 				note := "指定 UIN 未通过图片样本验证"
 				if err != nil {
@@ -124,17 +160,17 @@ func main() {
 			if docRoot != "" {
 				sources = append(sources, filepath.Join(docRoot, "app_data", "login"))
 			}
-			if *scanDir != "" {
-				sources = append(sources, *scanDir)
+			if o.scanDir != "" {
+				sources = append(sources, o.scanDir)
 			}
 			sources = append(sources, base)
 			foundUin, ks, sample, ok, _ := dat2img.DiscoverUin(res.Wxid, sources, thumbDir)
 			if ok {
 				setImageKey(&res, foundUin, ks, true, sample)
-			} else if *noBruteUin {
+			} else if o.noBruteUin {
 				res.ImageSample = sample
 				res.Notes = appendNote(res.Notes, "已通过 -no-brute-uin 跳过 uin 内存匹配;图片密钥不可用。可用 -uin <数字> 手动指定")
-			} else if *relogin {
+			} else if o.relogin {
 				// Defer: WeChat will be quit for relogin. We capture the uin from
 				// the freshly-logged-in process AFTER the data-key capture.
 				res.ImageSample = sample
@@ -155,23 +191,23 @@ func main() {
 	}
 
 	// ---- Data key (version-dispatched: passive memory scan vs active hook) ----
-	if !*imgOnly {
-		useActive := *forceActive || *relogin
-		if !*forcePassive && !useActive {
+	if !o.imgOnly {
+		useActive := o.forceActive || o.relogin
+		if !o.forcePassive && !useActive {
 			// Auto: >= ~4.1.10 keeps the key out of scannable memory.
 			useActive = active.NeedsActive(acc.FullVersion)
 		}
 
 		if !useActive {
 			// Passive memory scan (works on WeChat < ~4.1.10).
-			if *wide {
+			if o.wide {
 				os.Setenv("KEYTOOL_WIDE_SCAN", "1")
 			}
 			dataKey, imgKeyMem, err := acc.GetKey(ctx)
 			if err != nil {
 				res.Notes = appendNote(res.Notes, "被动内存扫描失败: "+err.Error())
 				// Fall back to observing crypto calls unless passive was pinned.
-				if !*forcePassive {
+				if !o.forcePassive {
 					useActive = true
 				}
 			} else {
@@ -192,8 +228,9 @@ func main() {
 				PID:      acc.PID,
 				ExePath:  acc.ExePath,
 				DataDir:  base,
-				WaitSec:  *waitSec,
-				Relogin:  *relogin,
+				WaitSec:  o.waitSec,
+				Relogin:  o.relogin,
+				OnEvent:  emit,
 			})
 			if err != nil {
 				res.Notes = appendNote(res.Notes, "主动抓取: "+err.Error())
@@ -210,7 +247,7 @@ func main() {
 	}
 
 	// Re-detect the same account, never arbitrarily select another logged-in one.
-	if *relogin {
+	if o.relogin {
 		if current := currentAccount(acc.Name, acc.DataDir); current != nil {
 			res.PID = current.PID
 			res.Platform = current.Platform
@@ -221,31 +258,209 @@ func main() {
 			res.Notes = appendNote(res.Notes, "重新登录后未找到原账号，跳过图片内存扫描")
 		}
 	}
-	if !*noBruteUin && *uinFlag == "" && res.ImageKeyHex == "" && res.Wxid != "" && res.PID != 0 && ctx.Err() == nil {
+	if !o.noBruteUin && o.uin == "" && res.ImageKeyHex == "" && res.Wxid != "" && res.PID != 0 && ctx.Err() == nil {
+		emit.Call(uistream.Event{Phase: uistream.PhaseScanningImage})
 		tryBruteImageKey(ctx, &res, res.PID, base)
 	}
-	if *outputPath != "" || *asJSON || *outputFormat == "wxkeydump" {
+	return res, nil
+}
+
+// runCLI runs the extraction and writes the result as before (file, JSON, or
+// human-readable), exiting non-zero on cancellation or when nothing was found.
+func runCLI(ctx context.Context, o options) {
+	res, err := extract(ctx, o, nil)
+	if err != nil {
+		fail("%v", err)
+	}
+	if o.outputPath != "" || o.asJSON || o.outputFormat == "wxkeydump" {
 		if err := writeDiagnostics(os.Stderr, res); err != nil {
 			fail("write diagnostics: %v", err)
 		}
 	}
-	if ctx.Err() != nil && *outputPath != "" {
+	if ctx.Err() != nil && o.outputPath != "" {
 		fail("操作已取消，未创建或覆盖输出文件")
 	}
-	if *outputPath != "" {
-		if err := writeRequestedKeyFile(*outputPath, res, *outputFormat, *imgOnly); err != nil {
+	if o.outputPath != "" {
+		if err := writeRequestedKeyFile(o.outputPath, res, o.outputFormat, o.imgOnly); err != nil {
 			fail("write output: %v", err)
 		}
-	} else if *asJSON || *outputFormat == "wxkeydump" {
-		if err := encodeResult(os.Stdout, res, *outputFormat); err != nil {
+		dropFileOwnership(o.outputPath)
+	} else if o.asJSON || o.outputFormat == "wxkeydump" {
+		if err := encodeResult(os.Stdout, res, o.outputFormat); err != nil {
 			fail("write JSON: %v", err)
 		}
 	} else {
-		printHuman(res, *imgOnly)
+		printHuman(res, o.imgOnly)
 	}
-	if ctx.Err() != nil || !requestSucceeded(res, *imgOnly) {
+	if ctx.Err() != nil || !requestSucceeded(res, o.imgOnly) {
 		os.Exit(1)
 	}
+}
+
+// runUI serves the local web page, drives one or more capture runs through it
+// (the user may retry), and offers the keys.json for download. It blocks until
+// the user chooses "完成" or the process is interrupted.
+func runUI(ctx context.Context, o options) {
+	srv, err := webui.New()
+	if err != nil {
+		fail("启动界面失败: %v", err)
+	}
+	url, err := srv.Start()
+	if err != nil {
+		fail("启动界面失败: %v", err)
+	}
+	fmt.Fprintf(os.Stderr, "本地取密钥界面已启动：%s\n（没有自动打开浏览器就手动打开这个地址）\n", url)
+	openBrowser(url)
+
+	for {
+		srv.Reset()
+		var res result
+		var runErr error
+		if o.uiDemo {
+			res, runErr = demoRun(ctx, srv.Emit)
+		} else {
+			res, runErr = extract(ctx, o, srv.Emit)
+		}
+
+		if runErr != nil {
+			srv.Emit(uistream.Event{Phase: uistream.PhaseError, Message: runErr.Error()})
+			srv.SetError(runErr.Error())
+		} else {
+			var buf bytes.Buffer
+			if err := encodeResult(&buf, res, "wxkeydump"); err != nil {
+				srv.Emit(uistream.Event{Phase: uistream.PhaseError, Message: err.Error()})
+				srv.SetError(err.Error())
+			} else {
+				srv.SetResult(buf.Bytes(), summaryOf(res))
+				srv.Emit(doneEvent(res))
+				if o.outputPath != "" {
+					if err := writeRequestedKeyFile(o.outputPath, res, o.outputFormat, o.imgOnly); err == nil {
+						dropFileOwnership(o.outputPath)
+					}
+				}
+			}
+		}
+
+		select {
+		case <-srv.Retry():
+			continue
+		case <-srv.Closed():
+		case <-ctx.Done():
+		}
+		break
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	srv.Shutdown(sctx)
+}
+
+// doneEvent summarizes a finished result for the UI, carrying counts only.
+func doneEvent(r result) uistream.Event {
+	return uistream.Event{
+		Phase:      uistream.PhaseDone,
+		DBKeys:     len(r.DBKeys),
+		Unmatched:  len(r.UnmatchedDBs),
+		Unreadable: len(r.UnreadableDBs),
+		ImageOK:    r.ImageKeyOK,
+	}
+}
+
+// summaryOf builds the one-line result shown above the download button. It uses
+// only counts and fixed strings, never account-controlled text, so the small
+// amount of markup it carries is safe to render.
+func summaryOf(r result) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "抓到 <b>%d</b> 个数据库密钥。", len(r.DBKeys))
+	if r.ImageKeyOK {
+		b.WriteString(` <span class="pill ok">图片密钥 ✓</span>`)
+	}
+	if n := len(r.UnmatchedDBs); n > 0 {
+		fmt.Fprintf(&b, ` <span class="pill warn">%d 个库未覆盖</span>`, n)
+	}
+	return b.String()
+}
+
+// demoRun feeds the UI a scripted capture so the interface can be previewed
+// without a real WeChat (e.g. on a non-macOS machine). It produces placeholder
+// keys, never real ones.
+func demoRun(ctx context.Context, emit uistream.Emit) (result, error) {
+	steps := []struct {
+		e uistream.Event
+		d time.Duration
+	}{
+		{uistream.Event{Phase: uistream.PhasePreparing}, 600 * time.Millisecond},
+		{uistream.Event{Phase: uistream.PhaseWaitingLogin}, 1500 * time.Millisecond},
+		{uistream.Event{Phase: uistream.PhaseAttached, PID: 2533, Arch: "x86_64"}, 800 * time.Millisecond},
+		{uistream.Event{Phase: uistream.PhaseCapturing, Count: 3, PID: 2533}, 400 * time.Millisecond},
+		{uistream.Event{Phase: uistream.PhaseCapturing, Count: 7, PID: 2533}, 400 * time.Millisecond},
+		{uistream.Event{Phase: uistream.PhaseVerifying, Count: 7}, 700 * time.Millisecond},
+	}
+	for _, s := range steps {
+		emit.Call(s.e)
+		select {
+		case <-ctx.Done():
+			return result{}, ctx.Err()
+		case <-time.After(s.d):
+		}
+	}
+	return result{
+		Account: "demo", Platform: "darwin", Version: 4, FullVersion: "4.1.15",
+		DataKey:       "2128e175ec028db33c030fa7355bf309ce6047d7c2fa42216ddc46e66941215c",
+		DataKeyMethod: "演示数据",
+		DBKeys: map[string]string{
+			"db_storage/message/message_0.db": "2128e175ec028db33c030fa7355bf309ce6047d7c2fa42216ddc46e66941215c",
+			"db_storage/session/session.db":   "2719600b9421ccaa1ddb32ec367d48834e39b2038dd7f8450b45bb5e5f003cc8",
+			"db_storage/contact/contact.db":   "e6ebd7d8b6abe0fff0e49c397d130bf1977c3d4360a7cae1375eba0dec11f73e",
+		},
+		DBKeysBySalt: map[string]string{
+			"00112233445566778899aabbccddeeff": "2128e175ec028db33c030fa7355bf309ce6047d7c2fa42216ddc46e66941215c",
+			"ffeeddccbbaa99887766554433221100": "2719600b9421ccaa1ddb32ec367d48834e39b2038dd7f8450b45bb5e5f003cc8",
+		},
+		ImageKeyHex: "32313362643366653432316562363631", ImageKeyOK: true,
+		UnmatchedDBs: []string{"db_storage/message/message_9.db"},
+	}, nil
+}
+
+// openBrowser opens url in the user's default browser. Under sudo it opens as
+// the invoking user (SUDO_USER) so the page lands in that user's browser, not
+// root's session. Failure is non-fatal: the URL is already printed to stderr.
+func openBrowser(url string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		if u := os.Getenv("SUDO_USER"); u != "" && os.Geteuid() == 0 {
+			cmd = exec.Command("sudo", "-u", u, "open", url)
+		} else {
+			cmd = exec.Command("open", url)
+		}
+	case "linux":
+		cmd = exec.Command("xdg-open", url)
+	default:
+		return
+	}
+	_ = cmd.Start()
+}
+
+// dropFileOwnership hands a sudo-created output file back to the invoking user,
+// so they can read and upload it without a separate chown. No-op when not root.
+func dropFileOwnership(path string) {
+	if path == "" || os.Geteuid() != 0 {
+		return
+	}
+	name := os.Getenv("SUDO_USER")
+	if name == "" {
+		return
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		return
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	_ = os.Chown(path, uid, gid)
 }
 
 // setImageKey fills the image-key fields of res from a derived key.
@@ -301,32 +516,32 @@ func currentAccount(name, dataDir string) *wechat.Account {
 	return selectAccount(mgr.GetAccounts(), name, dataDir)
 }
 
-func pickAccount(pid int) *wechat.Account {
+func pickAccount(pid int) (*wechat.Account, error) {
 	mgr := wechat.NewManager()
 	if err := mgr.Load(); err != nil {
-		fail("failed to scan for WeChat processes: %v", err)
+		return nil, fmt.Errorf("failed to scan for WeChat processes: %v", err)
 	}
 	accounts := mgr.GetAccounts()
 	if len(accounts) == 0 {
-		fail("no running WeChat process found (open WeChat and log in)")
+		return nil, fmt.Errorf("没有找到运行中的微信，请先打开微信并登录")
 	}
 	if pid != 0 {
 		for _, a := range accounts {
 			if a.PID == uint32(pid) {
-				return a
+				return a, nil
 			}
 		}
-		fail("no WeChat process with PID %d", pid)
+		return nil, fmt.Errorf("no WeChat process with PID %d", pid)
 	}
 	if len(accounts) == 1 {
-		return accounts[0]
+		return accounts[0], nil
 	}
-	fmt.Fprintln(os.Stderr, "Multiple WeChat processes; re-run with -p <pid>:")
+	var b strings.Builder
+	b.WriteString("找到多个微信进程，请用 -p <pid> 指定：")
 	for _, a := range accounts {
-		fmt.Fprintf(os.Stderr, "  PID %d  %s  [%s, %s]\n", a.PID, a.Name, a.FullVersion, a.DataDir)
+		fmt.Fprintf(&b, "\n  PID %d  %s  [%s, %s]", a.PID, a.Name, a.FullVersion, a.DataDir)
 	}
-	os.Exit(1)
-	return nil
+	return nil, fmt.Errorf("%s", b.String())
 }
 
 // cleanWxidFromPath derives the login wxid (e.g. wxid_abc123) from an account

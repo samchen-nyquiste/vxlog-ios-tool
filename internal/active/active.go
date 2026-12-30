@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/samchen-nyquiste/keytool-ios/internal/uistream"
 	"github.com/samchen-nyquiste/keytool-ios/internal/wechat/decrypt/darwin"
 )
 
@@ -65,6 +66,11 @@ type Params struct {
 	DataDir  string // searched recursively for *.db
 	WaitSec  int    // capture window (click around WeChat meanwhile)
 	Relogin  bool   // attach at next WeChat launch (--waitfor) to catch login-time decrypts
+
+	// OnEvent, when set, receives progress events (waiting-for-login, attached,
+	// candidates captured, verifying). It never receives key material. nil is a
+	// no-op, so the capture path works unchanged for callers that don't set it.
+	OnEvent uistream.Emit
 }
 
 // Result holds the verified data key(s).
@@ -93,6 +99,7 @@ func ExtractDataKey(ctx context.Context, p Params) (*Result, error) {
 		return nil, fmt.Errorf("未从进程捕获到任何候选密钥(抓取时请在微信里翻聊天记录/点开会话)")
 	}
 
+	p.OnEvent.Call(uistream.Event{Phase: uistream.PhaseVerifying, Count: len(candidates)})
 	return verifyCandidates(ctx, p.DataDir, candidates, capture.PID)
 }
 
