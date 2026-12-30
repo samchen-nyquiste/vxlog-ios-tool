@@ -6,6 +6,16 @@
   `https://github.com/samchen-nyquiste/vxlog-ios-tool/releases/latest/download/keytool-ios-macos-universal.zip`
 - 构建方式：`v*` tag 触发 GitHub Actions，在 macOS runner 上构建 arm64 + x86_64 的 universal 二进制并打成 zip，见 `.github/workflows/release.yml`。
 
+## 最简单：双击 `keytool-ios.command`
+
+解压后，zip 里带了一个 **`keytool-ios.command`**。**双击它**即可：它会打开终端、请你输入一次开机密码，然后浏览器自动打开一个引导页，一步步带你退出微信、重新登录、取出密钥，并把 `keys.json` 存到 WXLog 能自动读取的位置——回 WXLog 点「一键开始」就导入了，无需手动下载或上传。
+
+- 取密钥需要管理员权限，所以那一次开机密码去不掉。
+- 首次双击若被 macOS 拦下，在 Finder 里**右键 `keytool-ios.command` →「打开」**确认一次即可（之后不再提示）。
+- 仍需先装 Xcode 命令行工具（见下方第 1 步），工具运行时要用系统 `lldb`。
+
+想手动在终端里跑、或了解全部参数，见下面。
+
 ## 下载与首次运行（macOS）
 
 **1. 前置依赖（必须）**：本工具运行时调用系统 `lldb`，需先安装 Xcode 命令行工具：

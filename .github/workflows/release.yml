@@ -50,6 +50,8 @@ jobs:
           "$LIPO" -create build/keytool-ios-arm64 build/keytool-ios-amd64 -output keytool-ios-macos/keytool-ios
           "$LIPO" -info keytool-ios-macos/keytool-ios
           cp README.md LICENSE keytool-ios-macos/
+          cp packaging/keytool-ios.command keytool-ios-macos/
+          chmod +x keytool-ios-macos/keytool-ios keytool-ios-macos/keytool-ios.command
           zip -r -q dist/keytool-ios-macos-universal.zip keytool-ios-macos
           ls -la dist
 
