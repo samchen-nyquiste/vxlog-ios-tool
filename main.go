@@ -96,6 +96,18 @@ func main() {
 	if o.outputFormat != "native" && o.outputFormat != "wxkeydump" {
 		fail("-format must be native or wxkeydump")
 	}
+	// Default destination: WXLog's canonical key file (~/.chatlog/keys.json),
+	// so the user only has to click 一键开始 and WXLog auto-imports it — no
+	// upload. An explicit -o overrides the location; -json/-img-only opt out.
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if o.outputPath == "" && !o.imgOnly && !o.asJSON {
+		o.outputPath = defaultKeyFilePath()
+		if !set["format"] {
+			o.outputFormat = "wxkeydump" // the format WXLog reads
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -281,10 +293,16 @@ func runCLI(ctx context.Context, o options) {
 		fail("操作已取消，未创建或覆盖输出文件")
 	}
 	if o.outputPath != "" {
+		ensureKeyDir(o.outputPath)
 		if err := writeRequestedKeyFile(o.outputPath, res, o.outputFormat, o.imgOnly); err != nil {
 			fail("write output: %v", err)
 		}
 		dropFileOwnership(o.outputPath)
+		if o.outputPath == defaultKeyFilePath() && o.outputFormat == "wxkeydump" {
+			fmt.Fprintf(os.Stderr, "已写入 %s —— 回到 WXLog 点「一键开始」即可自动导入，无需上传。\n", o.outputPath)
+		} else {
+			fmt.Fprintf(os.Stderr, "已写入 %s\n", o.outputPath)
+		}
 	} else if o.asJSON || o.outputFormat == "wxkeydump" {
 		if err := encodeResult(os.Stdout, res, o.outputFormat); err != nil {
 			fail("write JSON: %v", err)
@@ -331,13 +349,18 @@ func runUI(ctx context.Context, o options) {
 				srv.Emit(uistream.Event{Phase: uistream.PhaseError, Message: err.Error()})
 				srv.SetError(err.Error())
 			} else {
-				srv.SetResult(buf.Bytes(), summaryOf(res))
-				srv.Emit(doneEvent(res))
-				if o.outputPath != "" {
+				// Write to WXLog's canonical location (or -o) so the user can
+				// just click 一键开始; the download button stays as a fallback.
+				// The demo must never touch the real key file.
+				if !o.uiDemo && o.outputPath != "" {
+					ensureKeyDir(o.outputPath)
 					if err := writeRequestedKeyFile(o.outputPath, res, o.outputFormat, o.imgOnly); err == nil {
 						dropFileOwnership(o.outputPath)
+						srv.SetSavedPath(o.outputPath)
 					}
 				}
+				srv.SetResult(buf.Bytes(), summaryOf(res))
+				srv.Emit(doneEvent(res))
 			}
 		}
 
@@ -461,6 +484,46 @@ func dropFileOwnership(path string) {
 		return
 	}
 	_ = os.Chown(path, uid, gid)
+}
+
+// invokingHome returns the home directory of the human user running the tool.
+// Under sudo it resolves SUDO_USER so files land in that user's home, not
+// root's; WXLog, run as that user, reads keys.json from there.
+func invokingHome() string {
+	if name := os.Getenv("SUDO_USER"); name != "" && os.Geteuid() == 0 {
+		if u, err := user.Lookup(name); err == nil && u.HomeDir != "" {
+			return u.HomeDir
+		}
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		return u.HomeDir
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
+// defaultKeyFilePath is WXLog's canonical key file for the invoking user,
+// ~/.chatlog/keys.json. It mirrors WXLog's own CanonicalKeyFile so the one-click
+// flow finds the file this tool writes.
+func defaultKeyFilePath() string {
+	home := invokingHome()
+	if home == "" {
+		return "keys.json"
+	}
+	return filepath.Join(home, ".chatlog", "keys.json")
+}
+
+// ensureKeyDir creates the output file's parent directory (0700) and, under
+// sudo, hands it to the invoking user so WXLog can read what lands inside.
+func ensureKeyDir(path string) {
+	dir := filepath.Dir(path)
+	if dir == "" || dir == "." {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	dropFileOwnership(dir)
 }
 
 // setImageKey fills the image-key fields of res from a derived key.

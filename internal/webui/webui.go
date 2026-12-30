@@ -36,6 +36,7 @@ type Server struct {
 	keys     []byte // wxkeydump-format keys.json, served by /keys.json
 	filename string
 	summary  string
+	savedTo  string // where the file was also written on disk (for the one-click hint)
 	ready    bool
 	errMsg   string
 
@@ -127,6 +128,14 @@ func (s *Server) SetError(msg string) {
 	s.mu.Unlock()
 }
 
+// SetSavedPath records where the keys.json was also written on disk, so the UI
+// can tell the user they can just click 一键开始 in WXLog.
+func (s *Server) SetSavedPath(path string) {
+	s.mu.Lock()
+	s.savedTo = path
+	s.mu.Unlock()
+}
+
 // Reset clears per-run state before a retry so the UI starts the steps afresh.
 func (s *Server) Reset() {
 	s.mu.Lock()
@@ -135,6 +144,7 @@ func (s *Server) Reset() {
 	s.ready = false
 	s.errMsg = ""
 	s.summary = ""
+	s.savedTo = ""
 	s.mu.Unlock()
 }
 
@@ -211,7 +221,8 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 		Error    string `json:"error,omitempty"`
 		Summary  string `json:"summary,omitempty"`
 		Filename string `json:"filename"`
-	}{Ready: s.ready, Error: s.errMsg, Summary: s.summary, Filename: s.filename}
+		SavedTo  string `json:"saved_to,omitempty"`
+	}{Ready: s.ready, Error: s.errMsg, Summary: s.summary, Filename: s.filename, SavedTo: s.savedTo}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
